@@ -6,7 +6,7 @@ provari itself is a command-line program. Provari Solver puts a board on top of 
 
 ![Provari Solver: a position with variations and a proven win](docs/screenshots/main.png)
 
-> This is an independent, unofficial project. It is not made or endorsed by provari's author. It was built with the help of Claude, an AI assistant.
+> This is an independent, unofficial project. It is not made or endorsed by provari's author.
 
 ## Features
 
