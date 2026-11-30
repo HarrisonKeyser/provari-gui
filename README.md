@@ -49,7 +49,7 @@ Proofs are saved in a `Proofs` folder next to the app. Your settings, moves and 
 The app runs `provari.exe` with the options you choose and reads its output:
 - **Searches** use `provari prove`.
 - **Verifying** uses `provari check`.
-- **Exploring a proof** reads the proof's tree from `provari line --pgn`.
+- **Exploring a proof** reads the proof's tree from `provari line --pgn`. These exports can be hundreds of MB, so the app indexes the file once (a few seconds, then saved in `cache/`) and reads only the positions you visit. The cache keeps the six most recent exports.
 
 The "shorter wins with no time limit" feature runs one search after another with `--most N-1`, because provari writes a proof only when a search ends.
 

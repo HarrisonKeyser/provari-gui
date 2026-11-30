@@ -693,66 +693,175 @@ class GameModel:
         return g
 
 
-class ProofTree:
-    """A proof, as exported by `provari line PROOF --pgn`: the attacker's move at every position,
-    and every defence (except those that lose at once)."""
+class LazyNode:
+    """A position in a proof read lazily from provari's PGN export: its moves, board and
+    'mate in N' are only worked out when the explorer looks at it."""
 
-    def __init__(self, fen, root, attacker, path=""):
-        self.fen, self.root, self.attacker, self.path = fen, root, attacker, path
-        self._values()
+    __slots__ = ("tree", "parent", "san", "cont", "comment", "turn_before", "number",
+                 "_children", "_move", "_fen", "_value")
 
-    def _values(self):
-        """value = the attacker's moves still to come along the longest line (a 'mate in N')."""
-        order, stack = [], [self.root]
-        while stack:
-            n = stack.pop()
-            order.append(n)
-            stack.extend(n.children)
-        for n in reversed(order):
-            n.value = max(((1 if c.turn_before == self.attacker else 0) + c.value for c in n.children), default=0)
+    def __init__(self, tree, parent, san, cont, comment, turn_before, number, fen=None):
+        self.tree, self.parent, self.san, self.cont, self.comment = tree, parent, san, cont, comment
+        self.turn_before, self.number = turn_before, number
+        self._children = self._move = self._value = None
+        self._fen = fen
+
+    def _resolve(self):
+        b = chess.variant.AtomicBoard(self.parent.fen)
+        self._move = b.parse_san(self.san)
+        b.push(self._move)
+        self._fen = b.fen()
+
+    @property
+    def move(self):
+        if self.parent is not None and self._move is None:
+            self._resolve()
+        return self._move
+
+    @property
+    def fen(self):
+        if self._fen is None:
+            self._resolve()
+        return self._fen
+
+    @property
+    def children(self):
+        if self._children is None:
+            b = chess.variant.AtomicBoard(self.fen)
+            self._children = [LazyNode(self.tree, self, san, cont, comment, b.turn, b.fullmove_number)
+                              for san, comment, cont in self.tree.read_moves(self.cont)]
+        return self._children
+
+    @property
+    def value(self):
+        """The attacker's moves still to come along the longest line from here."""
+        if self._value is None:
+            m = re.search(r"mate in (\d+)", self.comment or "")
+            if m:
+                self._value = int(m.group(1))
+            else:
+                att = self.tree.attacker
+                self._value = max(((1 if c.turn_before == att else 0) + c.value for c in self.children), default=0)
+        return self._value
+
+    def path(self):
+        out, n = [], self
+        while n.parent is not None:
+            out.append(n)
+            n = n.parent
+        return out[::-1]
+
+
+class LazyProof:
+    """provari's PGN export of a proof, opened without reading it all: one pass finds where every
+    bracketed variation ends, and moves are read from the file only for positions you visit."""
+
+    TOKEN = re.compile(rb"\s*(\{[^}]*\}|\(|\)|\$\d+|\d+\.+|[^\s(){}]+)")
+
+    def __init__(self, pgn_path, proof_path, progress=None):
+        import mmap
+        from array import array
+        from bisect import bisect_left
+        self._bisect = bisect_left
+        self.path = proof_path
+        self._file = open(pgn_path, "rb")
+        self.mm = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        head = self.mm[:8192].decode("utf-8", "replace")
+        m = re.search(r'\[FEN "([^"]+)"\]', head)
+        self.fen = chess.variant.AtomicBoard(m.group(1) if m else START_FEN).fen()
+        first = chess.variant.AtomicBoard(self.fen)
+        m = re.search(r"after which (White|Black) wins at once", head)
+        self.attacker = (m.group(1) == "White") if m else first.turn
+        # the move text starts after the last header line
+        start = 0
+        for hm in re.finditer(rb"^\[[^\]\n]*\]\s*$", self.mm[:8192], re.M):
+            start = hm.end()
+        # where each "(" closes: openings in file order, and the matching ")" for each
+        idx_path = pgn_path + ".idx"
+        self.opens, self.closes = array("q"), array("q")
+        if os.path.isfile(idx_path) and os.path.getmtime(idx_path) >= os.path.getmtime(pgn_path):
+            with open(idx_path, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                self.opens.fromfile(f, n)
+                self.closes.fromfile(f, n)
+        else:
+            # provari's comments ("mate in N", the intro) never contain brackets, so a plain scan is enough
+            stack, opens, closes, mm = [], self.opens, self.closes, self.mm
+            total = len(mm) or 1
+            o, c, k = mm.find(b"(", start), mm.find(b")", start), 0
+            while c != -1:
+                if o != -1 and o < c:
+                    stack.append(len(opens))
+                    opens.append(o)
+                    closes.append(-1)
+                    o = mm.find(b"(", o + 1)
+                else:
+                    if stack:
+                        closes[stack.pop()] = c
+                    c = mm.find(b")", c + 1)
+                k += 1
+                if progress and k % 400000 == 0:
+                    progress(c / total)
+            try:
+                with open(idx_path, "wb") as f:
+                    f.write(len(opens).to_bytes(8, "little"))
+                    opens.tofile(f)
+                    closes.tofile(f)
+            except OSError:
+                pass
+        self.root = LazyNode(self, None, "", start, "", not first.turn, first.fullmove_number, fen=self.fen)
+
+    def close(self):
+        try:
+            self.mm.close()
+            self._file.close()
+        except Exception:
+            pass
 
     @property
     def length(self):
         return self.root.value
 
+    def _token(self, pos):
+        m = self.TOKEN.match(self.mm, pos)
+        if not m:
+            return None, len(self.mm), len(self.mm)
+        return m.group(1).decode("utf-8", "replace"), m.start(1), m.end()
 
-def parse_proof_pgn(text, path=""):
-    """Read provari's PGN export of a proof into a ProofTree (no python-chess PGN module needed)."""
-    fen = START_FEN
-    m = re.search(r'\[FEN "([^"]+)"\]', text)
-    if m:
-        fen = m.group(1)
-    movetext = re.sub(r"^\s*\[[^\]]*\]\s*$", "", text, flags=re.M)
-    first = chess.variant.AtomicBoard(fen)
-    attacker = first.turn
-    m = re.search(r"after which (White|Black) wins at once", movetext)
-    if m:
-        attacker = m.group(1) == "White"
-    root = Node(fen=first.fen(), turn_before=not first.turn)
-    cur, board, stack = root, first, []
-    for tok in re.findall(r"\{[^}]*\}|\(|\)|[^\s(){}]+", movetext):
-        if tok.startswith("{"):
-            cur.comment = (cur.comment + " " + tok[1:-1].strip()).strip()
-        elif tok == "(":
-            stack.append((cur, board))
-            board = board.copy()
-            board.pop()
-            cur = cur.parent
-        elif tok == ")":
-            cur, board = stack.pop()
-        elif tok in ("1-0", "0-1", "1/2-1/2", "*") or tok.startswith("$") or re.fullmatch(r"\d+\.+", tok):
-            continue
-        else:
-            tok = re.sub(r"^\d+\.+", "", tok)
-            if not tok:
+    def _skip_group(self, open_pos):
+        i = self._bisect(self.opens, open_pos)
+        return self.closes[i] + 1
+
+    def read_moves(self, pos):
+        """[(san, comment, continuation)] for the move at `pos` and the alternatives bracketed after it."""
+        while True:
+            tok, s, e = self._token(pos)
+            if tok is None or tok in (")", "1-0", "0-1", "1/2-1/2", "*"):
+                return []
+            if tok.startswith("{") or tok.startswith("$") or re.fullmatch(r"\d+\.+", tok):
+                pos = e
                 continue
-            mv = board.parse_san(tok)
-            san, turn, number = board.san(mv), board.turn, board.fullmove_number
-            board.push(mv)
-            c = Node(mv, cur, san, board.fen(), turn, number)
-            cur.children.append(c)
-            cur = c
-    return ProofTree(root.fen, root, attacker, path)
+            if tok == "(":  # not expected here; skip it
+                pos = self._skip_group(s)
+                continue
+            break
+        san = re.sub(r"^\d+\.+", "", tok)
+        comment, sibs, p = "", [], e
+        while True:
+            tok, s, e = self._token(p)
+            if tok is None:
+                break
+            if tok.startswith("{"):
+                comment = (comment + " " + tok[1:-1].strip()).strip()
+                p = e
+            elif tok.startswith("$"):
+                p = e
+            elif tok == "(":
+                sibs.extend(self.read_moves(e))
+                p = self._skip_group(s)
+            else:
+                break
+        return [(san, comment, p)] + sibs
 
 
 class BoardView(ttk.Frame):
@@ -1162,6 +1271,7 @@ class App:
         except Exception:
             self.game = GameModel(START_FEN)
         self.proof_tree, self.pnode, self._proof_cache, self._proof_note = None, None, {}, ""
+        self._proof_loading = None
         self.mode = "play"
 
         if IS_WIN and "Segoe UI Variable Text" in tkfont.families(root):
@@ -2055,12 +2165,26 @@ class App:
         cached = self._proof_cache.get(path)
         if cached and cached[0] == os.path.getmtime(path):
             return self._enter_proof(cached[1])
+        if getattr(self, "_proof_loading", None):
+            self._aux_status("Still opening the last proof - one moment.")
+            return
         os.makedirs(CACHE_DIR, exist_ok=True)
-        self.pending_pgnload = (path, os.path.join(CACHE_DIR, os.path.basename(path) + ".pgn"))
+        pgn = os.path.join(CACHE_DIR, os.path.basename(path) + ".pgn")
+        self.pending_pgnload = (path, pgn)
+        if os.path.isfile(pgn) and os.path.getsize(pgn) > 0 and os.path.getmtime(pgn) >= os.path.getmtime(path):
+            return self._index_proof(path, pgn)  # exported before: no need to run provari again
+        self._forget_pgn(pgn)
         self._aux_status("Reading the proof...")
         self.write_log("")
         self.write_log(f"Opening {os.path.basename(path)} for exploring", "head")
-        self._run_aux([exe, "line", path, "--pgn", self.pending_pgnload[1]] + self.tb_read_args(), "pgnload")
+        self._run_aux([exe, "line", path, "--pgn", pgn] + self.tb_read_args(), "pgnload")
+
+    def _forget_pgn(self, pgn):
+        """Close any open proof that reads this export (Windows can't overwrite an open file)."""
+        for key, (_, tree) in list(self._proof_cache.items()):
+            if getattr(tree, "_file", None) and tree._file.name == pgn:
+                tree.close()
+                del self._proof_cache[key]
 
     def _pgn_loaded(self, rc):
         path, pgn = self.pending_pgnload
@@ -2068,31 +2192,59 @@ class App:
             self.set_banner("Could not read that proof.", "lose", (self.aux_err or self.aux_out or [""])[-1])
             self._aux_status("Ready")
             return
+        self._index_proof(path, pgn)
+
+    def _index_proof(self, path, pgn):
         size = os.path.getsize(pgn)
-        self._aux_status(f"Reading the proof ({size / 2**20:.1f} MB)...")
+        self._proof_loading = path
+        self._aux_status(f"Opening the proof ({size / 2**20:.0f} MB)...")
         if not self.runner.busy:  # the progress bar belongs to the search while one runs
-            self.progress.configure(mode="indeterminate")
-            self.progress.start(15)
+            self.progress.configure(mode="determinate", value=0, maximum=1000)
+
+        def progress(frac):
+            self.runner.q.put(("proofprogress", path, frac))
 
         def work():
             try:
-                with open(pgn, encoding="utf-8", errors="replace") as f:
-                    tree = parse_proof_pgn(f.read(), path)
+                tree = LazyProof(pgn, path, progress if size > 20 * 2**20 else None)
+                tree.length  # read the first position now, off the window's thread
                 self.runner.q.put(("proof", path, tree))
             except Exception as e:  # noqa
                 self.runner.q.put(("proof", path, e))
         threading.Thread(target=work, daemon=True).start()
 
     def _proof_ready(self, path, tree):
+        self._proof_loading = None
         if not self.runner.busy:
-            self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
         if isinstance(tree, Exception):
             self.set_banner("Could not read that proof.", "lose", str(tree))
-            self.set_status("Ready")
+            self._aux_status("Ready")
             return
         self._proof_cache[path] = (os.path.getmtime(path), tree)
+        while len(self._proof_cache) > 3:  # keep the last few open; close the oldest
+            old = next(iter(self._proof_cache))
+            if old == path:
+                break
+            self._proof_cache.pop(old)[1].close()
+        self._trim_pgn_cache(keep={tree._file.name for _, tree in self._proof_cache.values()})
         self._enter_proof(tree)
+
+    def _trim_pgn_cache(self, keep, max_files=6):
+        """Exports can be hundreds of MB: keep only the most recently used ones."""
+        try:
+            files = sorted((os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR) if f.endswith(".pgn")),
+                           key=os.path.getmtime, reverse=True)
+        except OSError:
+            return
+        for f in files[max_files:]:
+            if f in keep:
+                continue
+            for x in (f, f + ".idx"):
+                try:
+                    os.remove(x)
+                except OSError:
+                    pass
 
     def _enter_proof(self, tree):
         if self.mode == "edit":
@@ -2921,6 +3073,10 @@ class App:
                     self._finished(msg[1], msg[2])
                 elif kind == "proof":
                     self._proof_ready(msg[1], msg[2])
+                elif kind == "proofprogress":
+                    self._aux_status(f"Opening the proof... {msg[2]:.0%}")
+                    if not self.runner.busy:
+                        self.progress.configure(value=msg[2] * 1000)
         except queue.Empty:
             pass
         try:
@@ -3152,6 +3308,8 @@ class App:
                 return
             self.runner.stop()
         self.aux.stop()
+        for _, tree in self._proof_cache.values():
+            tree.close()
         self.save_settings()
         self._save_game()
         self.root.destroy()
