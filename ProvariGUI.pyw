@@ -2060,7 +2060,7 @@ class App:
         self._aux_status("Reading the proof...")
         self.write_log("")
         self.write_log(f"Opening {os.path.basename(path)} for exploring", "head")
-        self._run_aux([exe, "line", path, "--pgn", self.pending_pgnload[1]], "pgnload")
+        self._run_aux([exe, "line", path, "--pgn", self.pending_pgnload[1]] + self.tb_read_args(), "pgnload")
 
     def _pgn_loaded(self, rc):
         path, pgn = self.pending_pgnload
@@ -2486,6 +2486,15 @@ class App:
             return None
         return path
 
+    def tb_read_args(self):
+        """Tablebases for reading a proof (line / PGN): proofs that end in tablebase wins need them,
+        whether or not the search switch is on."""
+        dirs = [d for d in self.v_tb.get().strip().split(TB_SEP) if d and os.path.isdir(d)]
+        if not dirs:
+            found = find_tablebases()
+            dirs = [d for d in found.split(TB_SEP) if d]
+        return ["--tablebases", TB_SEP.join(dirs)] if dirs else []
+
     def tb_args(self):
         tb = self.v_tb.get().strip()
         if self.v_use_tb.get() and tb:
@@ -2556,6 +2565,7 @@ class App:
             self._aux_status("Still reading the last proof - one moment.")
             return False
         self.aux_out, self.aux_err = [], []
+        self._aux_last = (list(args), tag)
         if tag != "line":
             self.write_log(self._cmd_text(args), "cmd")
         try:
@@ -2573,6 +2583,23 @@ class App:
     def _aux_finished(self, tag, rc):
         self.aux.proc = None
         out, err = "\n".join(self.aux_out), "\n".join(self.aux_err)
+        args = self._aux_last[0] if getattr(self, "_aux_last", None) else []
+        if rc != 0 and "--tablebases" in args and re.search(r"no option|unknown option", err + out, re.I):
+            # this provari's line command takes no --tablebases: try again without it
+            k = args.index("--tablebases")
+            return self._run_aux(args[:k] + args[k + 2:], tag)
+        if rc != 0 and re.search(r"needs the tablebases", err + out):
+            need = re.search(r"needs the tablebases up to (\d+)", err + out)
+            msg = ("This proof ends in tablebase wins, so reading it needs the Atomic tablebases"
+                   + (f" (up to {need.group(1)} pieces)" if need else "") + ". Set their folder on the Settings tab.")
+            if tag == "line":
+                self._explore_set(msg + "\n", "err")
+            else:
+                self.set_banner("Could not read that proof.", "lose", msg)
+            if tag == "pgnload" and not self.runner.busy:
+                self.progress.stop()
+            self._aux_status("Ready")
+            return
         if tag == "line":
             if rc == 0 and out.strip():
                 self._explore_set(out.rstrip() + "\n")
@@ -2714,6 +2741,7 @@ class App:
         moves = " ".join(self.v_moves.get().split())
         if moves:
             args.append(moves)
+        args += self.tb_read_args()
         self.nb.select(1)
         self._explore_set(f"Loading{' after ' + moves if moves else ''}...\n")
         self._run_aux(args, "line")
@@ -2768,7 +2796,7 @@ class App:
         self.nb.select(0)
         self.write_log("")
         self.write_log(f"Exporting PGN to {path}", "head")
-        self._run_aux([exe, "line", self.current_proof, "--pgn", path], "pgn")
+        self._run_aux([exe, "line", self.current_proof, "--pgn", path] + self.tb_read_args(), "pgn")
 
     def show_version(self):
         exe = self.exe()
