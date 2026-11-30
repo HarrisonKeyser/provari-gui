@@ -1,0 +1,8 @@
+# your own data (kept next to the app on your PC, not in the repo)
+settings.json
+game.json
+history.json
+Proofs/
+cache/
+__pycache__/
+*.pyc
