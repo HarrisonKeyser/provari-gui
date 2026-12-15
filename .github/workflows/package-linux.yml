@@ -1,0 +1,47 @@
+# Builds provari for Linux from the fork's atomicdb-build branch (with its
+# network and model built in, as its releases carry them) and packages it with
+# Provari Solver: Provari-Solver-linux-x86_64.tar.gz, for a release. Built on
+# Ubuntu 24.04 and checked to need no glibc newer than 2.34, as upstream's
+# releases are (Ubuntu 22.04, Debian 12, Fedora 35 and later).
+name: package-linux
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: HarrisonKeyser/provari
+          ref: atomicdb-build
+          path: provari
+      - run: rustup update --no-self-update stable
+      - run: sh provari/data/fetch.sh
+      - run: cargo build --release --locked --features bundled
+        working-directory: provari
+      - name: glibc 2.34 or later
+        run: |
+          needs=$(objdump -T provari/target/release/provari | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
+          echo "needs $needs"
+          test "$(printf '%s\n' "$needs" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34
+      - name: The app, with provari in its provari folder
+        run: |
+          mkdir out
+          git -C app archive --format=tar --prefix="Provari GUI/" HEAD | tar -x -C out
+          mkdir -p "out/Provari GUI/provari"
+          cp provari/target/release/provari "out/Provari GUI/provari/"
+          chmod +x "out/Provari GUI/provari/provari" "out/Provari GUI/start-provari-solver.sh"
+          "out/Provari GUI/provari/provari" --version
+          "out/Provari GUI/provari/provari" --help | grep -q -- "--graph"
+          echo "provari: $(git -C provari rev-parse --short HEAD)" > "out/Provari GUI/provari/BUILT-FROM.txt"
+          tar -C out -czf Provari-Solver-linux-x86_64.tar.gz "Provari GUI"
+          sha256sum Provari-Solver-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Provari-Solver-linux-x86_64
+          path: Provari-Solver-linux-x86_64.tar.gz

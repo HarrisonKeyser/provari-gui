@@ -46,6 +46,13 @@ provari itself is a command-line program. Provari Solver puts a board on top of 
 
 To update later, download the newest release and copy its files over the old ones: your settings, proofs and shares stay where they are.
 
+### On Linux
+
+1. **Python 3.11 or newer with Tkinter:** `sudo apt install python3 python3-tk` (Debian, Ubuntu), `sudo dnf install python3 python3-tkinter` (Fedora), `sudo pacman -S python tk` (Arch).
+2. **Download `Provari-Solver-linux-x86_64.tar.gz`** from the [latest release](https://github.com/HarrisonKeyser/provari-gui/releases/latest) and unpack it: `tar -xzf Provari-Solver-linux-x86_64.tar.gz`. Its provari runs on 64-bit Linux with glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35 and later). Or build provari yourself: `cargo build --release --features bundled` in the fork's [`atomicdb` branch](https://github.com/HarrisonKeyser/provari/tree/atomicdb) after `sh data/fetch.sh`, and put `target/release/provari` in the app's `provari` folder.
+3. **Start it:** `./start-provari-solver.sh` in the `Provari GUI` folder.
+4. "Remember me" for AtomicDB keeps the password in your desktop's keyring (GNOME Keyring, KWallet) through `secret-tool` (package `libsecret-tools`, or `libsecret`); without it, you sign in each time. The app doesn't keep the computer awake during long searches as it does on Windows, so make sure it won't suspend.
+
 Proofs are saved in a `Proofs` folder next to the app. Your settings, moves and run history live in `settings.json`, `game.json` and `history.json` in the same folder.
 
 ## Keys
@@ -73,7 +80,7 @@ The app is a single Python file (`ProvariGUI.pyw`) using Tkinter. Bundled with i
 - `theme`: the [Sun Valley ttk theme](https://github.com/rdbende/Sun-Valley-ttk-theme), recoloured.
 - `pieces`: the cburnett chess pieces, pre-rendered.
 
-It has only been used on Windows. It should also start on Linux and macOS (with a provari binary for that system), but this hasn't been tried.
+It is used on Windows and tested on Linux. It should also start on macOS (with a provari binary for it), but this hasn't been tried.
 
 ## Licence
 
